@@ -1,0 +1,27 @@
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Private working material
+/archive/
+
+# Native build products and local verification output
+gpt_int
+out_c.txt
+out_ps.txt
+err_ps.txt
+out_f12_c.txt
+out_f12_ps.txt
+out_train_c.txt
+out_train_ps.txt
+out_train_f12_c.txt
+out_train_f12_ps.txt
+model_trained.mgw
+model_trained_f12.mgw
+input.txt
+oracle/
+oracle-f12/

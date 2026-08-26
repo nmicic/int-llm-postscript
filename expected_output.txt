@@ -1,0 +1,27 @@
+=== MicroGPT Integer-Only (Q16.48 Fixed-Point) ===
+Pi = 3.141592653589782
+loaded model.mgw
+vocab size: 27
+num params: 14272
+
+--- inference ---
+sample  1: kayla
+sample  2: daia
+sample  3: lee
+sample  4: kayan
+sample  5: maha
+sample  6: kaia
+sample  7: ramiar
+sample  8: anall
+sample  9: ainale
+sample 10: kelel
+sample 11: malana
+sample 12: arile
+sample 13: marion
+sample 14: avile
+sample 15: calan
+sample 16: kaylia
+sample 17: diaria
+sample 18: sarona
+sample 19: jahel
+sample 20: karin

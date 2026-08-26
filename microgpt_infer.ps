@@ -1,0 +1,512 @@
+%!PS
+% microgpt_infer.ps — MicroGPT inference in pure PostScript
+% ========================================================
+%
+% A bit-exact PostScript port of the inference path of microgpt_int.c
+% (int-llm): a 1-layer character-level GPT (n_embd=32, 4 heads, block=8)
+% computed entirely in Q16.48 fixed-point INTEGER arithmetic — no reals,
+% no transcendental operators, only integer add/mul/idiv/bitshift/xor.
+%
+% It loads the committed model.mgw (weights + tokenizer + PRNG state,
+% all int64) and reproduces the C oracle's stdout BYTE FOR BYTE:
+%
+%   ./gpt_int --load model.mgw        (C, Q16.48 integer oracle)
+%   gs -q -dBATCH -dNODISPLAY -dNOSAFER microgpt_infer.ps
+%
+% must produce identical output — same Pi digits, same 20 sampled names.
+%
+% Requires a PostScript interpreter with 64-bit integers (Ghostscript).
+% Wide intermediates from the C code use bounded limb arithmetic: 24-bit
+% product limbs and 31-bit division limbs keep every value in signed-64 range.
+%
+% Copyright 2026 Nenad Mićić
+% SPDX-License-Identifier: Apache-2.0
+
+/MG 240 dict def
+MG begin
+
+% Entry-point override used by microgpt_infer_f12.ps.  Keep the wide model
+% as the default so invoking this file directly preserves the original path.
+/ModelPath where { pop } { /ModelPath (model.mgw) def } ifelse
+
+% ------------------------------------------------------------------
+%  Constants (Q16.48)
+% ------------------------------------------------------------------
+/P24 16777216 def                    % 2^24
+/P48 281474976710656 def             % 2^48 = FP_ONE
+/M24 16777215 def                    % 2^24 - 1
+/M32 4294967295 def                  % 2^32 - 1
+/M48 281474976710655 def             % 2^48 - 1
+/FPTHREE 844424930131968 def         % 3 * FP_ONE
+/FPTEN 2814749767106560 def          % 10 * FP_ONE
+/FPHALFONE 140737488355328 def       % 2^47
+/I64MAX 9223372036854775807 def
+/NStr 24 string def
+/prn { NStr cvs print } bind def
+
+% ------------------------------------------------------------------
+%  bit length of a positive integer (0 -> 0)
+% ------------------------------------------------------------------
+/bitlen { % v -> nbits
+  0 exch
+  dup 4294967296 ge { -32 bitshift exch 32 add exch } if
+  dup 65536 ge      { -16 bitshift exch 16 add exch } if
+  dup 256 ge        {  -8 bitshift exch  8 add exch } if
+  dup 16 ge         {  -4 bitshift exch  4 add exch } if
+  dup 4 ge          {  -2 bitshift exch  2 add exch } if
+  dup 2 ge          {  -1 bitshift exch  1 add exch } if
+  add
+} bind def
+
+% ------------------------------------------------------------------
+%  fpmul: Q16.48 multiply == C's fp_mul: asr48(a*b) with a 128-bit
+%  product. Computed as floor((a*b)/2^48) via signed floor-splits into
+%  24-bit limbs; every intermediate provably fits a signed 64-bit int.
+% ------------------------------------------------------------------
+/msplit3 { % v -> v2 v1 v0   (v = v2*2^48 + v1*2^24 + v0, v1,v0 in [0,2^24))
+  dup 0 ge { dup P48 idiv } { dup 1 add P48 idiv 1 sub } ifelse  % v v2
+  dup 3 1 roll                 % v2 v v2
+  P48 mul sub                  % v2 vl        (vl in [0,2^48))
+  dup -24 bitshift             % v2 vl v1
+  exch M24 and                 % v2 v1 v0
+} bind def
+
+/fpmul { % a b -> floor(a*b / 2^48)
+  msplit3 /MB0 exch def /MB1 exch def /MB2 exch def
+  msplit3 /MA0 exch def /MA1 exch def /MA2 exch def
+  MA0 MB0 mul -24 bitshift
+  MA0 MB1 mul MA1 MB0 mul add add -24 bitshift        % carry from low 48 bits
+  MA0 MB2 mul MA1 MB1 mul add MA2 MB0 mul add add     % + col2
+  MA1 MB2 mul MA2 MB1 mul add P24 mul add             % + col3*2^24
+  MA2 MB2 mul P48 mul add                             % + col4*2^48
+} bind def
+
+% ------------------------------------------------------------------
+%  fpdiv: Q16.48 divide == C's fp_div: trunc((a<<48)/b), 128-bit
+%  numerator. Binary restoring division; remainder kept as two 31-bit
+%  limbs so nothing overflows even for divisors near 2^63.
+% ------------------------------------------------------------------
+/fpdiv { % a b -> trunc((a * 2^48) / b)
+  /DvD exch def /DvN exch def
+  /DvNeg DvN 0 lt DvD 0 lt xor def
+  /DvUA DvN abs def /DvUB DvD abs def
+  /DvDH DvUB -31 bitshift def
+  /DvDL DvUB 2147483647 and def
+  /DvRH 0 def /DvRL 0 def /DvQ 0 def
+  DvUA bitlen 47 add -1 0 {
+    /DvBi exch def
+    /DvRL DvRL 2 mul
+      DvBi 48 ge { DvUA DvBi 48 sub neg bitshift 1 and } { 0 } ifelse
+      add def
+    /DvRH DvRH 2 mul DvRL -31 bitshift add def
+    /DvRL DvRL 2147483647 and def
+    DvRH DvDH gt DvRH DvDH eq DvRL DvDL ge and or {
+      /DvRL DvRL DvDL sub def
+      DvRL 0 lt { /DvRL DvRL 2147483648 add def /DvRH DvRH 1 sub def } if
+      /DvRH DvRH DvDH sub def
+      /DvQ DvQ 2 mul 1 add def
+    } {
+      /DvQ DvQ 2 mul def
+    } ifelse
+  } for
+  DvNeg { DvQ neg } { DvQ } ifelse
+} bind def
+
+% ------------------------------------------------------------------
+%  fp_inv_sqrt: 1/sqrt(x), exact port of the C Newton iteration
+%  (range-reduce to [1,4), y*(3-x*y^2)/2 eight times, scale back).
+% ------------------------------------------------------------------
+/fpinvsqrt { % x -> 1/sqrt(x) in Q16.48
+  dup 0 le { pop 0 } {
+    /IsX exch def
+    /IsK IsX bitlen 1 sub 48 add 2 idiv 48 sub def   % floor((msb-48)/2)
+    /IsXN IsX IsK -2 mul bitshift def                % x >> 2k  (or << -2k)
+    /IsY IsXN bitlen 1 sub 48 eq { P48 } { FPHALFONE } ifelse def
+    8 {
+      /IsT IsY  FPTHREE  IsXN IsY IsY fpmul fpmul  sub  fpmul def
+      /IsY IsT 0 ge { IsT 2 idiv } { IsT 1 sub 2 idiv } ifelse def   % asr by 1
+      IsY 0 le { /IsY 1 def exit } if
+    } repeat
+    IsK 0 ge {
+      IsY IsK neg bitshift
+    } {
+      IsY  I64MAX IsK bitshift  gt
+        { I64MAX }
+        { IsY IsK neg bitshift } ifelse
+    } ifelse
+  } ifelse
+} bind def
+
+% ------------------------------------------------------------------
+%  exp: dyadic refinement (1 + x/2^14)^(2^14), then fp_safe_exp clamps
+% ------------------------------------------------------------------
+/fpexpdyadic14 { % x(>=0) -> e^x
+  -14 bitshift P48 add
+  14 { dup fpmul } repeat
+} bind def
+
+/fpsafeexp { % x -> e^x, clamped like C fp_safe_exp
+  dup FPTEN gt { pop FPTEN } if
+  dup FPTEN neg lt { pop 0 } {
+    dup 0 ge { fpexpdyadic14 } {
+      neg fpexpdyadic14
+      dup 0 ne { P48 exch fpdiv } if
+    } ifelse
+  } ifelse
+} bind def
+
+% ------------------------------------------------------------------
+%  xorshift64 PRNG, state as two 32-bit halves (RngHi, RngLo)
+% ------------------------------------------------------------------
+/RngLo 42 def /RngHi 0 def
+/rngnext {
+  /RnT RngLo 13 bitshift M32 and def
+  /RnU RngHi 13 bitshift RngLo -19 bitshift or M32 and def
+  /RngLo RngLo RnT xor def
+  /RngHi RngHi RnU xor def
+  /RnT RngLo -7 bitshift RngHi 25 bitshift M32 and or def
+  /RnU RngHi -7 bitshift def
+  /RngLo RngLo RnT xor def
+  /RngHi RngHi RnU xor def
+  /RnT RngLo 17 bitshift M32 and def
+  /RnU RngHi 17 bitshift RngLo -15 bitshift or M32 and def
+  /RngLo RngLo RnT xor def
+  /RngHi RngHi RnU xor def
+} bind def
+
+/rnguniform { % -> uniform in [0, FP_ONE)  == state >> 16
+  rngnext
+  RngHi 65536 mul RngLo -16 bitshift add
+} bind def
+
+% ------------------------------------------------------------------
+%  Pi via Machin's formula (only needed to reproduce the banner)
+% ------------------------------------------------------------------
+/atantaylor { % x maxterms -> arctan(x)
+  /AtMT exch def /AtX exch def
+  /AtXsq AtX AtX fpmul def
+  /AtTerm AtX def
+  /AtSum AtX def
+  1 1 AtMT {
+    /AtN exch def
+    /AtTerm AtTerm AtXsq fpmul neg def
+    /AtC AtTerm AtN 2 mul 1 add idiv def
+    AtC 0 eq { exit } if
+    /AtSum AtSum AtC add def
+  } for
+  AtSum
+} bind def
+
+/fpprint { % x decimals ->   (C fp_print: integer digit extraction)
+  /FpD exch def /FpX exch def
+  FpX 0 lt { (-) print /FpX FpX neg def } if
+  FpX -48 bitshift prn (.) print
+  /FpFr FpX M48 and def
+  FpD {
+    /FpFr FpFr 10 mul def
+    FpFr -48 bitshift prn
+    /FpFr FpFr M48 and def
+  } repeat
+} bind def
+
+% ------------------------------------------------------------------
+%  Little-endian readers over strings
+% ------------------------------------------------------------------
+/getu32 { % s off -> uint32
+  /GuO exch def /GuS exch def
+  GuS GuO 3 add get 256 mul
+  GuS GuO 2 add get add 256 mul
+  GuS GuO 1 add get add 256 mul
+  GuS GuO get add
+} bind def
+
+/geti64 { % s off -> int64 (two's complement, little-endian)
+  /GiO exch def /GiS exch def
+  GiS GiO 7 add get dup 127 gt { 256 sub } if
+  6 -1 0 { GiO add GiS exch get exch 256 mul add } for
+} bind def
+
+% ------------------------------------------------------------------
+%  Model buffers (hyperparams fixed: 32 dims, 4 heads, 1 layer, block 8)
+% ------------------------------------------------------------------
+/WPE 256 array def
+/WQ 1024 array def
+/WK 1024 array def
+/WV 1024 array def
+/WO 1024 array def
+/FC1 4096 array def
+/FC2 4096 array def
+/Keys 256 array def
+/Vals 256 array def
+/Xarr 32 array def
+/XRarr 32 array def
+/XNarr 32 array def
+/XNMarr 32 array def
+/Qarr 32 array def
+/Karr 32 array def
+/Varr 32 array def
+/AOarr 32 array def
+/TMP 32 array def
+/H1 128 array def
+/Al 8 array def
+/SampleBuf 8 string def
+0 1 255 { dup Keys exch 0 put Vals exch 0 put } for
+
+% ------------------------------------------------------------------
+%  .mgw loader (MGW v1, native little-endian, same checks as C)
+% ------------------------------------------------------------------
+/Buf 32768 string def
+
+/LoadModel { % path ->
+  /LdPath exch def
+  /Fh LdPath (r) file def
+  /Hdr 128 string def
+  Fh Hdr readstring pop pop
+  Hdr 0 get 77 eq Hdr 1 get 71 eq and
+  Hdr 2 get 87 eq and Hdr 3 get 0 eq and
+  Hdr 4 getu32 1 eq and
+  Hdr 8 getu32 16909060 eq and
+  not { (not a native-endian MGW v1 file\n) print flush stop } if
+  Hdr 64 getu32 32 eq
+  Hdr 68 getu32 4 eq and
+  Hdr 76 getu32 8 eq and
+  Hdr 80 getu32 1 eq and
+  Hdr 84 getu32 128 eq and
+  Hdr 92 getu32 8 eq and
+  not { (config mismatch\n) print flush stop } if
+  /Vocab Hdr 88 getu32 def
+  /BOS Vocab 1 sub def
+  /NU Vocab 1 sub def
+  /NT Hdr 12 getu32 def
+  /IdxOff Hdr 16 geti64 def
+
+  /WTE Vocab 32 mul array def
+  /LMH Vocab 32 mul array def
+  /Logits Vocab array def
+  /Probs Vocab array def
+  /TMap 16 dict def
+  TMap (wte) WTE put
+  TMap (wpe) WPE put
+  TMap (lm_head) LMH put
+  TMap (layers.0.attn_wq) WQ put
+  TMap (layers.0.attn_wk) WK put
+  TMap (layers.0.attn_wv) WV put
+  TMap (layers.0.attn_wo) WO put
+  TMap (layers.0.mlp_fc1) FC1 put
+  TMap (layers.0.mlp_fc2) FC2 put
+
+  /IdxBuf NT 96 mul string def
+  Fh IdxOff setfileposition
+  Fh IdxBuf readstring pop pop
+
+  /NumParams 0 def
+  /FoundW 0 def
+  0 1 NT 1 sub {
+    /LdI exch def
+    /EO LdI 96 mul def
+    /NL 0 def
+    { NL 64 ge { exit } if
+      IdxBuf EO NL add get 0 eq { exit } if
+      /NL NL 1 add def } loop
+    /Nm IdxBuf EO NL getinterval def
+    /Ne IdxBuf EO 64 add geti64 def
+    /Doff IdxBuf EO 72 add geti64 def
+    Nm (tokenizer.uchars) eq {
+      Ne Vocab 1 sub ne { (bad uchars\n) print flush stop } if
+      Fh Doff setfileposition
+      Fh Buf 0 Ne 8 mul getinterval readstring pop /Db exch def
+      /Uchars Ne string def
+      0 1 Ne 1 sub { /LdJ exch def
+        Uchars LdJ Db LdJ 8 mul geti64 put } for
+    } {
+      Nm (rng.state) eq {
+        Fh Doff setfileposition
+        Fh Buf 0 8 getinterval readstring pop /Db exch def
+        /RngLo Db 0 getu32 def
+        /RngHi Db 4 getu32 def
+      } {
+        TMap Nm known {
+          /Tarr TMap Nm get def
+          Tarr length Ne ne { (bad tensor size\n) print flush stop } if
+          Fh Doff setfileposition
+          Fh Buf 0 Ne 8 mul getinterval readstring pop /Db exch def
+          0 1 Ne 1 sub { /LdJ exch def
+            Tarr LdJ Db LdJ 8 mul geti64 put } for
+          /NumParams NumParams Ne add def
+          /FoundW FoundW 1 add def
+        } if
+      } ifelse
+    } ifelse
+  } for
+  FoundW 9 ne { (missing tensors\n) print flush stop } if
+  Fh closefile
+} bind def
+
+% ------------------------------------------------------------------
+%  Forward building blocks (exact ports)
+% ------------------------------------------------------------------
+/rmsnorm32 { % src dst ->   (dst may be src; scale = 1/sqrt(ms/32 + 1e-5))
+  /RmD exch def /RmS exch def
+  /RmMs 0 def
+  0 1 31 { /RmI exch def
+    /RmMs RmMs RmS RmI get dup fpmul add def } for
+  /RmScl RmMs 32 idiv 2814749767 add fpinvsqrt def
+  0 1 31 { /RmI exch def
+    RmD RmI RmS RmI get RmScl fpmul put } for
+} bind def
+
+/linfwd { % src w nout nin dst ->   (out[r] = sum_c w[r*nin+c]*src[c])
+  /LfD exch def /LfNi exch def /LfNo exch def /LfW exch def /LfS exch def
+  0 1 LfNo 1 sub { /LfR exch def
+    /LfB LfR LfNi mul def
+    /LfA 0 def
+    0 1 LfNi 1 sub { /LfC exch def
+      /LfA LfA LfW LfB LfC add get LfS LfC get fpmul add def } for
+    LfD LfR LfA put
+  } for
+} bind def
+
+/softmaxN { % src n dst ->   (dst may be src; C softmax_fwd)
+  /SxD exch def /SxN exch def /SxS exch def
+  /SxMx SxS 0 get def
+  1 1 SxN 1 sub { /SxI exch def
+    SxS SxI get dup SxMx gt { /SxMx exch def } { pop } ifelse } for
+  /SxSm 0 def
+  0 1 SxN 1 sub { /SxI exch def
+    /SxP SxS SxI get SxMx sub fpsafeexp def
+    SxD SxI SxP put
+    /SxSm SxSm SxP add def } for
+  SxSm 0 eq { /SxSm 1 def } if
+  /SxInv P48 SxSm fpdiv def
+  0 1 SxN 1 sub { /SxI exch def
+    SxD SxI SxD SxI get SxInv fpmul put } for
+} bind def
+
+/wchoice { % probs n -> idx   (C weighted_choice)
+  /WcN exch def /WcP exch def
+  /WcTot 0 def
+  0 1 WcN 1 sub { /WcI exch def
+    /WcTot WcTot WcP WcI get add def } for
+  WcTot 0 eq { 0 } {
+    /WcR rnguniform WcTot fpmul def
+    /WcRes -1 def
+    /WcCum 0 def
+    0 1 WcN 1 sub { /WcI exch def
+      /WcCum WcCum WcP WcI get add def
+      WcR WcCum lt { /WcRes WcI def exit } if } for
+    WcRes 0 lt { WcN 1 sub } { WcRes } ifelse
+  } ifelse
+} bind def
+
+% ------------------------------------------------------------------
+%  inference_forward: one token, KV cache, fills Logits
+% ------------------------------------------------------------------
+/inffwd { % token pos ->
+  /IfPos exch def /IfTok exch def
+  /IfTB IfTok 32 mul def
+  /IfPB IfPos 32 mul def
+  0 1 31 { /IfI exch def
+    Xarr IfI WTE IfTB IfI add get WPE IfPB IfI add get add put } for
+  Xarr Xarr rmsnorm32
+
+  % --- layer 0: attention ---
+  0 1 31 { /IfI exch def XRarr IfI Xarr IfI get put } for
+  Xarr XNarr rmsnorm32
+  XNarr WQ 32 32 Qarr linfwd
+  XNarr WK 32 32 Karr linfwd
+  XNarr WV 32 32 Varr linfwd
+  /IfCB IfPos 32 mul def
+  0 1 31 { /IfI exch def
+    Keys IfCB IfI add Karr IfI get put
+    Vals IfCB IfI add Varr IfI get put } for
+  /IfSeq IfPos 1 add def
+  0 1 3 { /IfH exch def
+    /IfHs IfH 8 mul def
+    0 1 IfSeq 1 sub { /IfS exch def
+      /IfDot 0 def
+      0 1 7 { /IfJ exch def
+        /IfDot IfDot
+          Qarr IfHs IfJ add get
+          Keys IfS 32 mul IfHs add IfJ add get
+          fpmul add def } for
+      Al IfS IfDot ATTNSCALE fpmul put } for
+    Al IfSeq Al softmaxN
+    0 1 7 { /IfJ exch def
+      /IfAcc 0 def
+      0 1 IfSeq 1 sub { /IfS exch def
+        /IfAcc IfAcc
+          Al IfS get
+          Vals IfS 32 mul IfHs add IfJ add get
+          fpmul add def } for
+      AOarr IfHs IfJ add IfAcc put } for
+  } for
+  AOarr WO 32 32 TMP linfwd
+  0 1 31 { /IfI exch def
+    Xarr IfI TMP IfI get XRarr IfI get add put } for
+
+  % --- layer 0: MLP ---
+  0 1 31 { /IfI exch def XRarr IfI Xarr IfI get put } for
+  Xarr XNMarr rmsnorm32
+  XNMarr FC1 128 32 H1 linfwd
+  0 1 127 { /IfI exch def
+    H1 IfI get 0 le { H1 IfI 0 put } if } for
+  H1 FC2 32 128 TMP linfwd
+  0 1 31 { /IfI exch def
+    Xarr IfI TMP IfI get XRarr IfI get add put } for
+
+  Xarr LMH Vocab 32 Logits linfwd
+} bind def
+
+% ------------------------------------------------------------------
+%  mgpt_generate_sample: temperature 0.5, sample until BOS or 8 chars
+% ------------------------------------------------------------------
+/gensample { % -> string
+  /GsLen 0 def
+  /GsTok BOS def
+  0 1 7 { /GsPos exch def
+    GsTok GsPos inffwd
+    0 1 Vocab 1 sub { /GsI exch def
+      Logits GsI Logits GsI get INVT fpmul put } for
+    Logits Vocab Probs softmaxN
+    Probs Vocab wchoice /GsTok exch def
+    GsTok BOS eq { exit } if
+    GsTok NU lt {
+      SampleBuf GsLen Uchars GsTok get put
+      /GsLen GsLen 1 add def } if
+  } for
+  0 1 255 { dup Keys exch 0 put Vals exch 0 put } for
+  SampleBuf 0 GsLen getinterval
+} bind def
+
+/prsample { % idx str ->
+  exch (sample ) print
+  dup 10 lt { ( ) print } if
+  prn (: ) print
+  print (\n) print
+} bind def
+
+% ------------------------------------------------------------------
+%  main — mirrors microgpt_int.c main() with --load model.mgw
+% ------------------------------------------------------------------
+/FPPI
+  P48 5 idiv 40 atantaylor 16 mul
+  P48 239 idiv 15 atantaylor 4 mul
+  sub def
+
+(=== MicroGPT Integer-Only \(Q16.48 Fixed-Point\) ===\n) print
+(Pi = ) print FPPI 15 fpprint (\n) print
+
+ModelPath LoadModel
+(loaded ) print ModelPath print (\n) print
+(vocab size: ) print Vocab prn (\n) print
+(num params: ) print NumParams prn (\n) print
+
+/ATTNSCALE 8 P48 mul fpinvsqrt def       % 1/sqrt(head_dim)
+/INVT P48 P48 2 idiv fpdiv def           % 1/temperature = 2.0
+
+(\n--- inference ---\n) print
+1 1 20 { /SiI exch def
+  gensample SiI exch prsample } for
+flush
+
+end
