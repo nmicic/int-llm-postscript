@@ -2,26 +2,11 @@
 
 **Bit-exact, integer-only MicroGPT training and inference in pure PostScript.**
 
-This repository runs a character-level GPT (1 transformer layer, 32
-dimensions, 4 heads, block size 8) entirely in PostScript and reproduces the
-[int-llm](https://github.com/nmicic/int-llm) C Q16.48 integer oracle byte for
-byte:
+Ghostscript trained a 14,272-parameter character model from scratch for 5,000 steps. All 5,000 loss lines, the 20 sampled names and the 115,576-byte checkpoint matched the Q16.48 C training run byte for byte. [Training comparison](#training) · [C reference](https://github.com/nmicic/int-llm)
 
-```
-$ make verify
-./gpt_int --load model.mgw > out_c.txt
-gs -q -dBATCH -dNODISPLAY -dNOSAFER microgpt_infer.ps > out_ps.txt
-cmp out_c.txt out_ps.txt
-BIT-EXACT: PASS — C oracle and PostScript agree byte-for-byte (20/20 samples)
-```
+For a quick inference check, run `make verify-ps` with 64-bit Ghostscript. The model takes 122 forward passes to produce the 20 names, from `kayla` to `karin`. The command compares all 485 output bytes with the committed transcript. [Expected output](expected_output.txt) · [Article on the three implementations](https://dev.to/nmicic/the-same-gpt-in-sql-postscript-and-brainfuck-byte-for-byte-59lc)
 
-Both print the same 485 bytes: the Machin-formula Pi banner
-(`Pi = 3.141592653589782`, integer-truncation warts and all) and the same
-20 sampled names — `kayla`, `daia`, `lee`, … `karin` — 122 forward passes
-through the transformer, every sampled token identical because every one of
-the ~1.8 million Q16.48 multiplies rounds identically.
-
-Runtime: about **2 seconds** in Ghostscript for the full 20-sample run.
+**Nenad Micic, Belgium** · [LinkedIn](https://be.linkedin.com/in/nenadmicic) · [ORCID](https://orcid.org/0009-0005-6816-8621) · [Citation and BibTeX](citation.md)
 
 ## Integer-only execution
 
@@ -173,8 +158,17 @@ PostScript or model files when running with `-dNOSAFER`.
 - `int-llm-postscript` — the same computation expressed in the language your
   laser printer speaks.
 
-Created by Nenad Mićić as part of the `int-llm` family of reproducible
-integer inference experiments.
+## Related int-llm repositories
+
+| Repository | Contribution |
+| --- | --- |
+| [int-llm](https://github.com/nmicic/int-llm) | Provides the Q16.48 C reference for end-to-end MicroGPT training and TinyLlama-1.1B inference. |
+| [int-llm-precision-ladder](https://github.com/nmicic/int-llm-precision-ladder) | Converts TinyLlama to mixed F11/F12 two-byte weights and checks its greedy choices against the Q16.48 reference. |
+| [int-llm-q16-16](https://github.com/nmicic/int-llm-q16-16) | Measures how narrowing parameters, gradients and Adam moments changes MicroGPT training memory and held-out loss. |
+| [int-llm-coordinate-permutation](https://github.com/nmicic/int-llm-coordinate-permutation) | Tests reversible changes to token, neuron, attention-head and residual-coordinate order in Llama checkpoints. |
+| [int-llm-sql](https://github.com/nmicic/int-llm-sql) | Runs integer MicroGPT inference inside SQLite and compares the generated output with the C reference. |
+| [int-llm-brainfuck](https://github.com/nmicic/int-llm-brainfuck) | Generates Brainfuck programs for integer MicroGPT inference and training and records their results against C. |
+| [int-llm-viz](https://github.com/nmicic/int-llm-viz) | Shows the weights in a browser and replays all 122 recorded MicroGPT inference steps using BigInt. |
 
 ## License
 

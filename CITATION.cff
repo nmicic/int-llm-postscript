@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+message: "If you use int-llm-postscript, please cite this software revision."
+type: software
+title: "Integer MicroGPT training and inference in PostScript (int-llm-postscript)"
+authors:
+  - family-names: "Mićić"
+    given-names: "Nenad"
+    orcid: "https://orcid.org/0009-0005-6816-8621"
+repository-code: "https://github.com/nmicic/int-llm-postscript"
+commit: "e52a14d64da329ed8f150e5bd6b0cb21e5d2b5b4"
+url: "https://github.com/nmicic/int-llm-postscript/tree/e52a14d64da329ed8f150e5bd6b0cb21e5d2b5b4"
+license: Apache-2.0
+abstract: >-
+  This PostScript implementation trains and samples a character-level MicroGPT
+  in Q16.48 arithmetic using Ghostscript. A 5,000-step training run matched
+  the C reference on all loss lines, 20 samples and the final 115,576-byte
+  checkpoint.
+keywords:
+  - PostScript
+  - Ghostscript
+  - MicroGPT
+  - model training
+  - integer inference
