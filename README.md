@@ -158,7 +158,9 @@ PostScript or model files when running with `-dNOSAFER`.
 - `int-llm-postscript` — the same computation expressed in the language your
   laser printer speaks.
 
-## Related int-llm repositories
+<a name="related-int-llm-repositories"></a>
+
+## All/Related int-llm repositories
 
 | Repository | Contribution |
 | --- | --- |
@@ -170,6 +172,7 @@ PostScript or model files when running with `-dNOSAFER`.
 | [int-llm-q16-16](https://github.com/nmicic/int-llm-q16-16) | Measures how narrowing parameters, gradients and Adam moments changes MicroGPT training memory and held-out loss. |
 | [int-llm-coordinate-permutation](https://github.com/nmicic/int-llm-coordinate-permutation) | Tests reversible changes to token, neuron, attention-head and residual-coordinate order in Llama checkpoints. |
 | [int-llm-sql](https://github.com/nmicic/int-llm-sql) | Runs integer MicroGPT inference inside SQLite and compares the generated output with the C reference. |
+| [int-llm-postscript](https://github.com/nmicic/int-llm-postscript) | Trains and samples MicroGPT in PostScript, reproducing the integer C checkpoint and training output byte for byte. |
 | [int-llm-brainfuck](https://github.com/nmicic/int-llm-brainfuck) | Generates Brainfuck programs for integer MicroGPT inference and training and records their results against C. |
 | [int-llm-viz](https://github.com/nmicic/int-llm-viz) | Shows the weights in a browser and replays all 122 recorded MicroGPT inference steps using BigInt. |
 
